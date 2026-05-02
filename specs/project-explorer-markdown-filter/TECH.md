@@ -12,7 +12,7 @@ The Project Explorer is implemented as `FileTreeView` in `app/src/code/file_tree
 
 `FileTreeItem` has three variants: `File { metadata, depth, mouse_state, draggable_state }`, `DirectoryHeader { directory, depth, mouse_state, draggable_state }`, and `SectionLabel { label: String }`.
 
-`SegmentedControl<T>` is already used in `app/src/view_components/markdown_toggle_view.rs`. That file is the canonical pattern.
+`SegmentedControl<T>` is already used in `app/src/view_components/markdown_toggle_view.rs`. That file is the canonical pattern. The base `SegmentedControl` is a fixed-width control; we extend it with an opt-in `with_fill_width(true)` that wraps each option in `Expanded` and drops the internal `MAX_WIDTH` clamp. The flag is off by default, so the existing call sites (`markdown_toggle_view.rs`, `universal_developer_input.rs`, `create_api_key_modal.rs`) keep their natural-width behavior.
 
 `OpenedFilesModel` (`app/src/code/opened_files.rs`) is a singleton mapping repo root → `OpenedFilesInRepo` (a `HashMap<PathBuf, Instant>`). `file_opened()` records a timestamp. The model emits `()` events on every write.
 
@@ -53,25 +53,37 @@ recent_md_mouse_states: HashMap<StandardizedPath, MouseStateHandle>,
 recent_md_paths: Vec<StandardizedPath>,
 ```
 
+`recent_md_mouse_states` and `recent_md_paths` are cleared whenever the user switches back to `AllFiles` so derived state can't leak across filter modes (see `set_filter_mode`).
+
 `recent_md_paths` is a pre-computed cache of the top-5 recently-opened `.md` paths. It is updated in several places (see §6) so that `rebuild_flattened_items()` — which has no `ctx` — can use it directly.
 
 `recent_md_mouse_states` preserves hover state across renders for RECENT file rows.
 
 ### 4. `SegmentedControl` wiring
 
-Follows the `markdown_toggle_view.rs` pattern. On `SegmentedControlEvent::OptionSelected`:
+Follows the `markdown_toggle_view.rs` pattern, with `with_fill_width(true)` so the control stretches across the panel header. On `SegmentedControlEvent::OptionSelected`, the view calls a private `set_filter_mode(mode, ctx)` method:
 
 ```rust
-FileTreeAction::SetFilterMode(mode) => {
-    self.filter_mode = *mode;
-    if *mode == FileTreeFilterMode::OnlyMarkdown {
-        let opened_model = OpenedFilesModel::as_ref(ctx);
-        self.recent_md_paths = self.collect_recent_md_paths(opened_model);
+fn set_filter_mode(&mut self, mode: FileTreeFilterMode, ctx: &mut ViewContext<Self>) {
+    if self.filter_mode == mode { return; }
+    self.filter_mode = mode;
+    self.selected_item = None; // index is mode-specific
+    match mode {
+        OnlyMarkdown => {
+            let opened_model = OpenedFilesModel::as_ref(ctx);
+            self.recent_md_paths = self.collect_recent_md_paths(opened_model);
+        }
+        AllFiles => {
+            self.recent_md_paths.clear();
+            self.recent_md_mouse_states.clear();
+        }
     }
     self.rebuild_flattened_items();
     ctx.notify();
 }
 ```
+
+Selection is dropped on every mode switch because the flattened list is rebuilt and a stale `index` could land on a different item or on a `SectionLabel`.
 
 Subscribe to `OpenedFilesModel` for live RECENT updates:
 
@@ -88,13 +100,15 @@ ctx.subscribe_to_model(&OpenedFilesModel::handle(ctx), |me, _, _, ctx| {
 
 ### 5. Markdown-aware flattening
 
-Free function `has_markdown_descendant(entry_map, path) -> bool` for O(subtree) check (short-circuits on first `.md`).
+Free function `has_markdown_descendant(entry_map, path) -> bool` for O(subtree) check (short-circuits on first `.md`). A small `path_ends_with_md` helper avoids `to_ascii_lowercase` allocations on every file. `dot_section_label(name) -> Option<String>` strips the leading `.` and uppercases (returns `None` for `.`/`..`/empty so they don't masquerade as section headers).
 
 `flatten_markdown_entry_for_root()` differs from `flatten_entry_for_root()`:
 - **File items**: skip if path does not end in `.md` (case-insensitive).
-- **DirectoryHeader items**: skip entirely if `!has_markdown_descendant(entry_map, &dir.path)`.
-- **Dot-directory roots** (depth == 0, name starts with `.`): push `SectionLabel { label }` (name uppercased, dot stripped). Always recurse regardless of `expanded_folders`.
-- **Non-dot roots** (depth == 0): push `DirectoryHeader`, recurse only if expanded — same as today.
+- **Directory items with no `.md` descendants**: skipped entirely.
+- **Workspace root** (`current_path == root_path`):
+  - If the root's name starts with `.` (e.g. user opened `~/.cursor`), push a `SectionLabel` with the uppercased label, then recurse children at `depth = 1` so they sit visually under the heading.
+  - Otherwise, the root header is hidden by design — recurse children directly at `depth = 0`. (See PRODUCT §22; users explicitly do not want the workspace-root header in this mode.)
+- **Nested directories**: always render as ordinary collapsible `DirectoryHeader`, regardless of whether the name starts with `.`. Section-label promotion is reserved for workspace-root-level dot-directories.
 
 ### 6. RECENT section — unified with tree items
 
@@ -210,6 +224,8 @@ Flex::column().with_child(header).with_child(Shrinkable::new(1.0, content))
 
 ## Follow-ups
 
-- Skip `SectionLabel` rows in keyboard navigation (`SelectPreviousItem`/`SelectNextItem`).
+- ~~Skip `SectionLabel` rows in keyboard navigation~~ — done via `find_navigable_neighbor` / `first_navigable_item`.
+- ~~Right-click on `SectionLabel` opens an empty menu~~ — `OpenContextMenu` returns early for label rows.
 - Telemetry: `FileTreeFilterModeChanged { mode }` event when user switches tabs.
 - Persist selected tab across panel close/reopen (currently resets to All Files per §6).
+- Cache `has_markdown_descendant` per rebuild if profiling shows hotspots on very large trees.

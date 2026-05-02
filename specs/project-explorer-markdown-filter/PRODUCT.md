@@ -44,7 +44,7 @@ Figma: none provided.
 
 12. **RECENT** shows up to 5 `.md` files, ordered by most recently opened first. If more than 5 `.md` files have been opened, only the 5 most recent are shown.
 
-13. Files in **RECENT** are displayed as a flat list with no indentation and no folder nesting. Each entry shows only the file name (not its full path).
+13. Files in **RECENT** are displayed as a flat list with no folder nesting. Each entry shows only the file name (not its full path). Rows are indented one level under the **RECENT** section heading to stay visually consistent with the indentation of contents under other section headings (e.g. dot-directory sections).
 
 14. Clicking a file in **RECENT** opens it in the same way as clicking a file in the regular tree.
 
@@ -56,7 +56,7 @@ Figma: none provided.
 
 ### Only Markdown mode — dot-directories
 
-18. A root directory whose name begins with `.` (a dot-directory — e.g. `.claude`, `.cursor`, `.worktree`) is rendered as a labeled section header rather than as an ordinary collapsible directory row. The section label is the directory name uppercased with the leading dot removed: `.claude` → **CLAUDE**, `.cursor` → **CURSOR**, `.worktree` → **WORKTREE**.
+18. A workspace-root directory (a path supplied as a working directory to the panel) whose name begins with `.` — a dot-directory, e.g. `.claude`, `.cursor`, `.worktree` — is rendered as a labeled section header rather than as an ordinary collapsible directory row. The section label is the directory name uppercased with the leading dot removed: `.claude` → **CLAUDE**, `.cursor` → **CURSOR**, `.worktree` → **WORKTREE**. Nested dot-directories deeper in the tree (e.g. `repo/src/.git`, `repo/.idea`) keep the ordinary collapsible directory row — the section-label promotion applies only at the workspace-root level.
 
 19. The section header is visually distinct from ordinary tree rows (e.g. all-caps label, no indent, no expand/collapse chevron). It is not clickable and does not toggle.
 
@@ -64,7 +64,7 @@ Figma: none provided.
 
 21. If a dot-directory contains no `.md` files recursively, its section header is not shown.
 
-22. Non-dot root directories (e.g. `src`, `docs`) render their subtree with the markdown filter applied, using the ordinary tree layout and expand/collapse behavior.
+22. Non-dot workspace-root directories (e.g. `src`, `docs`, `repo`) render their markdown-filtered subtree without their own root header — children are placed at the top level of the panel content. Folders inside the subtree retain ordinary expand/collapse behavior.
 
 23. The ordering of sections in the panel follows the same order as the working directories supplied to the panel: non-dot root directories appear in their natural order, and dot-directories appear as sections interleaved in the same positional order they would have in **All Files** mode.
 

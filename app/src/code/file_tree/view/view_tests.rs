@@ -19,7 +19,10 @@ use crate::workspace::sync_inputs::SyncedInputState;
 use crate::workspace::ToastStack;
 use crate::workspaces::user_workspaces::UserWorkspaces;
 
-use super::FileTreeView;
+use super::{
+    dot_section_label, has_markdown_descendant, path_ends_with_md, FileTreeFilterMode,
+    FileTreeItem, FileTreeView, RootDirectory,
+};
 
 fn std_path(path: &std::path::Path) -> warp_util::standardized_path::StandardizedPath {
     warp_util::standardized_path::StandardizedPath::try_from_local(path).unwrap()
@@ -48,6 +51,7 @@ fn initialize_app(
 
     let detected_repositories = app.add_singleton_model(|_| DetectedRepositories::default());
     let repository_metadata_model = app.add_singleton_model(RepoMetadataModel::new);
+    app.add_singleton_model(|_| crate::code::opened_files::OpenedFilesModel::new());
 
     (detected_repositories, repository_metadata_model)
 }
@@ -983,5 +987,342 @@ fn absorbed_descendant_is_unregistered_from_lazy_loaded_paths() {
                 assert!(!model.is_lazy_loaded_path(&std_path(&a), ctx));
             });
         });
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Markdown filter — pure helpers
+// ---------------------------------------------------------------------------
+
+#[test]
+fn path_ends_with_md_recognises_only_md_extension() {
+    assert!(path_ends_with_md("readme.md"));
+    assert!(path_ends_with_md("a/b/c.md"));
+    assert!(path_ends_with_md("FOO.MD"));
+    assert!(path_ends_with_md("Notes.Md"));
+    // Anything that doesn't end with `.md` must not match.
+    assert!(!path_ends_with_md("readme.markdown"));
+    assert!(!path_ends_with_md(".md.txt"));
+    assert!(!path_ends_with_md("md"));
+    assert!(!path_ends_with_md(""));
+    assert!(!path_ends_with_md("readme.rs"));
+}
+
+#[test]
+fn dot_section_label_strips_dot_and_uppercases() {
+    assert_eq!(dot_section_label(".cursor"), Some("CURSOR".to_string()));
+    assert_eq!(dot_section_label(".claude"), Some("CLAUDE".to_string()));
+    assert_eq!(dot_section_label(".worktree"), Some("WORKTREE".to_string()));
+    // Mixed case in the directory name still uppercases.
+    assert_eq!(dot_section_label(".MyConfig"), Some("MYCONFIG".to_string()));
+    // Non-dot names and bare dot-paths are not section labels.
+    assert_eq!(dot_section_label("src"), None);
+    assert_eq!(dot_section_label("."), None);
+    assert_eq!(dot_section_label(".."), None);
+    assert_eq!(dot_section_label(""), None);
+}
+
+// Helper: build a `FileTreeEntry` synthetically from `(path, is_directory)`
+// pairs, where each non-root path's parent must already be present in the
+// list. Children are added in input order. Avoids any filesystem I/O.
+fn build_entry_tree(
+    root: &std::path::Path,
+    nodes: &[(&std::path::Path, bool)],
+) -> repo_metadata::FileTreeEntry {
+    use repo_metadata::entry::{DirectoryEntry, Entry, FileMetadata};
+
+    fn build_dir(path: &std::path::Path, all: &[(&std::path::Path, bool)]) -> DirectoryEntry {
+        let mut children = Vec::new();
+        for (p, is_dir) in all.iter() {
+            if p.parent() != Some(path) {
+                continue;
+            }
+            if *is_dir {
+                children.push(Entry::Directory(build_dir(p, all)));
+            } else {
+                children.push(Entry::File(FileMetadata::new(p.to_path_buf(), false)));
+            }
+        }
+        DirectoryEntry {
+            path: warp_util::standardized_path::StandardizedPath::try_from_local(path).unwrap(),
+            children,
+            ignored: false,
+            loaded: true,
+        }
+    }
+
+    Entry::Directory(build_dir(root, nodes)).into()
+}
+
+// ---------------------------------------------------------------------------
+// has_markdown_descendant
+// ---------------------------------------------------------------------------
+
+#[test]
+fn has_markdown_descendant_is_true_when_md_anywhere_in_subtree() {
+    let repo = std::path::PathBuf::from("/repo_md_yes");
+    let docs = repo.join("docs");
+    let readme = docs.join("readme.md");
+    let entry = build_entry_tree(&repo, &[(docs.as_path(), true), (readme.as_path(), false)]);
+
+    assert!(has_markdown_descendant(&entry, &std_path(&repo)));
+    assert!(has_markdown_descendant(&entry, &std_path(&docs)));
+}
+
+#[test]
+fn has_markdown_descendant_is_false_when_no_md_files() {
+    let repo = std::path::PathBuf::from("/repo_md_no");
+    let src = repo.join("src");
+    let main = src.join("main.rs");
+    let entry = build_entry_tree(&repo, &[(src.as_path(), true), (main.as_path(), false)]);
+
+    assert!(!has_markdown_descendant(&entry, &std_path(&repo)));
+    assert!(!has_markdown_descendant(&entry, &std_path(&src)));
+}
+
+#[test]
+fn has_markdown_descendant_short_circuits_on_deep_md() {
+    // A `.md` deep under several non-md siblings should still flip the
+    // outer ancestors to true.
+    let repo = std::path::PathBuf::from("/repo_md_deep");
+    let a = repo.join("a");
+    let b = a.join("b");
+    let c = b.join("c");
+    let note = c.join("note.md");
+    let other = a.join("other.rs");
+    let entry = build_entry_tree(
+        &repo,
+        &[
+            (a.as_path(), true),
+            (other.as_path(), false),
+            (b.as_path(), true),
+            (c.as_path(), true),
+            (note.as_path(), false),
+        ],
+    );
+
+    assert!(has_markdown_descendant(&entry, &std_path(&repo)));
+    assert!(has_markdown_descendant(&entry, &std_path(&a)));
+    assert!(has_markdown_descendant(&entry, &std_path(&b)));
+    assert!(has_markdown_descendant(&entry, &std_path(&c)));
+}
+
+// ---------------------------------------------------------------------------
+// flatten_markdown_entry_for_root
+// ---------------------------------------------------------------------------
+
+// Helper: install a synthetic root directory into `view`, switch to
+// OnlyMarkdown mode, run a rebuild, and return the items for the caller to
+// inspect. Mirrors what `set_root_directories` + `set_filter_mode` would do
+// but without any RepoMetadataModel / VirtualFS plumbing — the tree is fully
+// in-memory.
+fn install_root_and_flatten(
+    view: &mut FileTreeView,
+    root: warp_util::standardized_path::StandardizedPath,
+    entry: repo_metadata::FileTreeEntry,
+) {
+    use std::collections::{HashMap, HashSet};
+
+    let mut expanded_folders = HashSet::new();
+    expanded_folders.insert(root.clone());
+    view.root_directories.insert(
+        root.clone(),
+        RootDirectory {
+            entry,
+            expanded_folders,
+            items: Vec::new(),
+            item_states: HashMap::new(),
+            remote_host_id: None,
+        },
+    );
+    view.displayed_directories = vec![root];
+    view.filter_mode = FileTreeFilterMode::OnlyMarkdown;
+    view.rebuild_flattened_items();
+}
+
+fn item_label(item: &FileTreeItem) -> String {
+    match item {
+        FileTreeItem::File {
+            metadata, depth, ..
+        } => {
+            format!("file:{}@{}", metadata.path.as_str(), depth)
+        }
+        FileTreeItem::DirectoryHeader {
+            directory, depth, ..
+        } => {
+            format!("dir:{}@{}", directory.path.as_str(), depth)
+        }
+        FileTreeItem::SectionLabel { label } => format!("label:{label}"),
+    }
+}
+
+#[test]
+fn flatten_markdown_keeps_only_md_files_under_non_dot_root() {
+    VirtualFS::test("flatten_md_only", |_dirs, _vfs| {
+        App::test((), |mut app| async move {
+            initialize_app(&mut app);
+            let (_, file_tree_view) = app.add_window(WindowStyle::NotStealFocus, FileTreeView::new);
+
+            let repo = std::path::PathBuf::from("/repo_only_md");
+            let docs = repo.join("docs");
+            let readme = docs.join("readme.md");
+            let main = docs.join("main.rs");
+            let bin = repo.join("bin.exe");
+            let entry = build_entry_tree(
+                &repo,
+                &[
+                    (docs.as_path(), true),
+                    (readme.as_path(), false),
+                    (main.as_path(), false),
+                    (bin.as_path(), false),
+                ],
+            );
+
+            file_tree_view.update(&mut app, |view, _ctx| {
+                install_root_and_flatten(view, std_path(&repo), entry);
+            });
+
+            file_tree_view.read(&app, |view, _ctx| {
+                let items = &view.root_directories[&std_path(&repo)].items;
+                let labels: Vec<String> = items.iter().map(item_label).collect();
+
+                // Non-md files at the root are dropped.
+                assert!(
+                    !labels.iter().any(|l| l.contains("bin.exe")),
+                    "bin.exe should be filtered out: {labels:?}"
+                );
+                // The docs directory is a non-dot nested dir → DirectoryHeader (collapsed by default).
+                assert!(
+                    labels
+                        .iter()
+                        .any(|l| l.starts_with("dir:") && l.contains("/docs@")),
+                    "docs/ should appear as DirectoryHeader: {labels:?}"
+                );
+                // No SectionLabel for the workspace root or for non-dot dirs.
+                assert!(
+                    !labels.iter().any(|l| l.starts_with("label:")),
+                    "non-dot tree must not produce section labels: {labels:?}"
+                );
+            });
+        })
+    });
+}
+
+#[test]
+fn flatten_markdown_skips_directories_without_md_descendants() {
+    VirtualFS::test("flatten_md_skip_empty", |_dirs, _vfs| {
+        App::test((), |mut app| async move {
+            initialize_app(&mut app);
+            let (_, file_tree_view) = app.add_window(WindowStyle::NotStealFocus, FileTreeView::new);
+
+            let repo = std::path::PathBuf::from("/repo_skip_empty");
+            let docs = repo.join("docs");
+            let readme = docs.join("readme.md");
+            let no_md_dir = repo.join("vendor");
+            let no_md_file = no_md_dir.join("lib.rs");
+            let entry = build_entry_tree(
+                &repo,
+                &[
+                    (docs.as_path(), true),
+                    (readme.as_path(), false),
+                    (no_md_dir.as_path(), true),
+                    (no_md_file.as_path(), false),
+                ],
+            );
+
+            file_tree_view.update(&mut app, |view, _ctx| {
+                install_root_and_flatten(view, std_path(&repo), entry);
+            });
+
+            file_tree_view.read(&app, |view, _ctx| {
+                let items = &view.root_directories[&std_path(&repo)].items;
+                let labels: Vec<String> = items.iter().map(item_label).collect();
+
+                assert!(
+                    labels.iter().any(|l| l.contains("/docs@")),
+                    "docs/ should remain because it contains a .md: {labels:?}"
+                );
+                assert!(
+                    !labels.iter().any(|l| l.contains("/vendor")),
+                    "vendor/ has no .md descendants and must be hidden: {labels:?}"
+                );
+            });
+        })
+    });
+}
+
+#[test]
+fn flatten_markdown_renders_nested_dot_dirs_as_directory_headers() {
+    VirtualFS::test("flatten_md_nested_dot", |_dirs, _vfs| {
+        App::test((), |mut app| async move {
+            initialize_app(&mut app);
+            let (_, file_tree_view) = app.add_window(WindowStyle::NotStealFocus, FileTreeView::new);
+
+            // Non-dot workspace root with a nested `.git` containing a .md.
+            // The nested dot-dir must NOT become a SectionLabel — only
+            // root-level dot-displayed-roots earn labels.
+            let repo = std::path::PathBuf::from("/repo_nested_dot");
+            let nested_dot = repo.join(".git");
+            let nested_md = nested_dot.join("hooks_readme.md");
+            let entry = build_entry_tree(
+                &repo,
+                &[(nested_dot.as_path(), true), (nested_md.as_path(), false)],
+            );
+
+            file_tree_view.update(&mut app, |view, _ctx| {
+                install_root_and_flatten(view, std_path(&repo), entry);
+            });
+
+            file_tree_view.read(&app, |view, _ctx| {
+                let items = &view.root_directories[&std_path(&repo)].items;
+                let labels: Vec<String> = items.iter().map(item_label).collect();
+
+                // The nested .git appears as a DirectoryHeader, not a label.
+                assert!(
+                    labels
+                        .iter()
+                        .any(|l| l.starts_with("dir:") && l.contains("/.git@")),
+                    "nested .git should be a DirectoryHeader: {labels:?}"
+                );
+                assert!(
+                    !labels.iter().any(|l| l.starts_with("label:")),
+                    "no section labels at nested level: {labels:?}"
+                );
+            });
+        })
+    });
+}
+
+#[test]
+fn flatten_markdown_dot_displayed_root_emits_section_label() {
+    VirtualFS::test("flatten_md_dot_root", |_dirs, _vfs| {
+        App::test((), |mut app| async move {
+            initialize_app(&mut app);
+            let (_, file_tree_view) = app.add_window(WindowStyle::NotStealFocus, FileTreeView::new);
+
+            // The workspace root itself starts with a dot.
+            let dot_root = std::path::PathBuf::from("/.cursor");
+            let prompt = dot_root.join("prompt.md");
+            let entry = build_entry_tree(&dot_root, &[(prompt.as_path(), false)]);
+
+            file_tree_view.update(&mut app, |view, _ctx| {
+                install_root_and_flatten(view, std_path(&dot_root), entry);
+            });
+
+            file_tree_view.read(&app, |view, _ctx| {
+                let items = &view.root_directories[&std_path(&dot_root)].items;
+                let labels: Vec<String> = items.iter().map(item_label).collect();
+
+                assert_eq!(
+                    labels.first().map(String::as_str),
+                    Some("label:CURSOR"),
+                    "first item must be the CURSOR section label: {labels:?}"
+                );
+                assert!(
+                    labels.iter().any(|l| l.contains("prompt.md@1")),
+                    "prompt.md must be indented one level under the label: {labels:?}"
+                );
+            });
+        })
     });
 }

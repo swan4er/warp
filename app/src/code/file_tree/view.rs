@@ -19,14 +19,18 @@ use warp_util::standardized_path::StandardizedPath;
 use repo_metadata::repositories::DetectedRepositories;
 use warp_core::send_telemetry_from_ctx;
 use warpui::elements::{
-    AcceptedByDropTarget, Align, Border, Clipped, ConstrainedBox, Container, CornerRadius, Dismiss,
-    Draggable, DraggableState, Empty, FormattedTextElement, MainAxisAlignment, Percentage, Radius,
-    Rect, SavePosition, Scrollable, Shrinkable,
+    AcceptedByDropTarget, Align, Clipped, ConstrainedBox, Container, CornerRadius, Dismiss,
+    Draggable, DraggableState, Empty, Fill as UiFill, FormattedTextElement, MainAxisAlignment,
+    Percentage, Radius, Rect, SavePosition, Scrollable, Shrinkable,
 };
 use warpui::fonts::Style;
 use warpui::keymap::FixedBinding;
 use warpui::platform::Cursor;
 use warpui::text_layout::TextAlignment;
+use warpui::ui_components::components::{Coords, UiComponentStyles};
+use warpui::ui_components::segmented_control::{
+    LabelConfig, RenderableOptionConfig, SegmentedControl, SegmentedControlEvent,
+};
 use warpui::{clipboard::ClipboardContent, id, ViewContext, WeakViewHandle};
 use warpui::{
     elements::{
@@ -147,7 +151,6 @@ pub enum FileTreeAction {
         id: FileTreeIdentifier,
         terminal_view: WeakViewHandle<TerminalView>,
     },
-    SetFilterMode(FileTreeFilterMode),
 }
 
 pub fn init(app: &mut AppContext) {
@@ -315,10 +318,8 @@ pub struct FileTreeView {
     pending_focus_target: Option<PendingFocusTarget>,
     /// Current filter mode for the panel header tabs.
     filter_mode: FileTreeFilterMode,
-    /// Hover state for the "All Files" tab button.
-    tab_all_files_mouse: MouseStateHandle,
-    /// Hover state for the "Only Markdown" tab button.
-    tab_only_markdown_mouse: MouseStateHandle,
+    /// Segmented control rendered in the panel header that drives `filter_mode`.
+    filter_mode_control: ViewHandle<SegmentedControl<FileTreeFilterMode>>,
     /// Mouse state handles for RECENT file rows (keyed by path, preserves hover state).
     recent_md_mouse_states: HashMap<StandardizedPath, MouseStateHandle>,
     /// Ordered list of recently-opened .md paths for the current workspace (top 5, most recent first).
@@ -342,12 +343,62 @@ struct PendingFocusTarget {
     scrolled: bool,
 }
 
+fn filter_mode_label(mode: FileTreeFilterMode) -> &'static str {
+    match mode {
+        FileTreeFilterMode::AllFiles => "All Files",
+        FileTreeFilterMode::OnlyMarkdown => "Only Markdown",
+    }
+}
+
+fn file_tree_filter_styles(app: &AppContext) -> UiComponentStyles {
+    let appearance = Appearance::as_ref(app);
+    let theme = appearance.theme();
+    UiComponentStyles {
+        font_family_id: Some(appearance.ui_font_family()),
+        font_size: Some(appearance.ui_font_size()),
+        border_radius: Some(CornerRadius::with_all(Radius::Pixels(4.0))),
+        border_width: Some(1.0),
+        border_color: Some(UiFill::Solid(theme.surface_3().into())),
+        background: Some(UiFill::Solid(theme.background().into())),
+        height: Some(20.0),
+        padding: Some(Coords::uniform(0.0)),
+        margin: Some(Coords::uniform(0.0)),
+        ..Default::default()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum NavDirection {
+    Previous,
+    Next,
+}
+
+/// Returns `true` if `path` ends with `.md` (case-insensitive).
+fn path_ends_with_md(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 3
+        && bytes[bytes.len() - 3] == b'.'
+        && bytes[bytes.len() - 2].eq_ignore_ascii_case(&b'm')
+        && bytes[bytes.len() - 1].eq_ignore_ascii_case(&b'd')
+}
+
+/// If `name` is a dot-directory name (e.g. `.cursor`), returns the section
+/// label to render in OnlyMarkdown mode (e.g. `CURSOR`). Otherwise returns
+/// `None`. A bare `.` or `..` is not a dot-directory.
+fn dot_section_label(name: &str) -> Option<String> {
+    let stripped = name.strip_prefix('.')?;
+    if stripped.is_empty() || stripped == "." {
+        return None;
+    }
+    Some(stripped.to_ascii_uppercase())
+}
+
 /// Returns `true` if `path` (a directory) recursively contains at least one `.md` file.
 fn has_markdown_descendant(entry_map: &FileTreeEntry, path: &StandardizedPath) -> bool {
     for child in entry_map.child_paths(path) {
         match entry_map.get(child) {
             Some(FileTreeEntryState::File(f)) => {
-                if f.path.as_str().to_ascii_lowercase().ends_with(".md") {
+                if path_ends_with_md(f.path.as_str()) {
                     return true;
                 }
             }
@@ -736,7 +787,50 @@ impl FileTreeView {
             }
         });
 
-        ctx.subscribe_to_model(&Appearance::handle(ctx), |_, _, _, ctx| {
+        let filter_mode_control = ctx.add_typed_action_view(|ctx| {
+            SegmentedControl::new(
+                vec![
+                    FileTreeFilterMode::AllFiles,
+                    FileTreeFilterMode::OnlyMarkdown,
+                ],
+                |mode, is_selected, app| {
+                    let appearance = Appearance::as_ref(app);
+                    let theme = appearance.theme();
+                    Some(RenderableOptionConfig {
+                        icon_path: "",
+                        icon_color: theme.main_text_color(theme.background()).into(),
+                        label: Some(LabelConfig {
+                            label: filter_mode_label(mode).into(),
+                            width_override: None,
+                            color: if is_selected {
+                                theme.main_text_color(theme.background()).into()
+                            } else {
+                                theme.disabled_text_color(theme.background()).into()
+                            },
+                        }),
+                        tooltip: None,
+                        background: if is_selected {
+                            UiFill::Solid(theme.surface_3().into())
+                        } else {
+                            UiFill::None
+                        },
+                    })
+                },
+                FileTreeFilterMode::AllFiles,
+                file_tree_filter_styles(ctx),
+            )
+            .with_fill_width(true)
+        });
+
+        ctx.subscribe_to_view(&filter_mode_control, |me, _, event, ctx| {
+            let SegmentedControlEvent::OptionSelected(mode) = event;
+            me.set_filter_mode(*mode, ctx);
+        });
+
+        ctx.subscribe_to_model(&Appearance::handle(ctx), |me, _, _, ctx| {
+            me.filter_mode_control.update(ctx, |control, ctx| {
+                control.set_styles(file_tree_filter_styles(ctx), ctx);
+            });
             ctx.notify();
         });
 
@@ -765,8 +859,7 @@ impl FileTreeView {
             registered_lazy_loaded_paths: HashSet::new(),
             pending_focus_target: None,
             filter_mode: FileTreeFilterMode::AllFiles,
-            tab_all_files_mouse: MouseStateHandle::default(),
-            tab_only_markdown_mouse: MouseStateHandle::default(),
+            filter_mode_control,
             recent_md_mouse_states: HashMap::new(),
             recent_md_paths: Vec::new(),
         };
@@ -1179,7 +1272,7 @@ impl FileTreeView {
                             .iter()
                             .enumerate()
                             .filter(|(_, item)| !item.is_section_label())
-                        .find(|(_, item)| item.path() == &selected_path)
+                            .find(|(_, item)| item.path() == &selected_path)
                         {
                             self.selected_item = Some(FileTreeIdentifier {
                                 root: new_root.clone(),
@@ -1658,6 +1751,83 @@ impl FileTreeView {
         });
     }
 
+    /// Returns the next selectable item after `from` in the given direction,
+    /// skipping non-interactive `SectionLabel` rows. Stays within the same
+    /// root.
+    fn find_navigable_neighbor(
+        &self,
+        from: &FileTreeIdentifier,
+        direction: NavDirection,
+    ) -> Option<FileTreeIdentifier> {
+        let root_dir = self.root_directories.get(&from.root)?;
+        let mut index = from.index;
+        loop {
+            index = match direction {
+                NavDirection::Previous => index.checked_sub(1)?,
+                NavDirection::Next => {
+                    let next = index.checked_add(1)?;
+                    if next >= root_dir.items.len() {
+                        return None;
+                    }
+                    next
+                }
+            };
+            let item = root_dir.items.get(index)?;
+            if !item.is_section_label() {
+                return Some(FileTreeIdentifier {
+                    root: from.root.clone(),
+                    index,
+                });
+            }
+        }
+    }
+
+    /// Returns the first selectable item across all displayed roots, skipping
+    /// `SectionLabel` rows.
+    fn first_navigable_item(&self) -> Option<FileTreeIdentifier> {
+        for (root, root_dir) in self.displayed_root_directories() {
+            for (index, item) in root_dir.items.iter().enumerate() {
+                if !item.is_section_label() {
+                    return Some(FileTreeIdentifier {
+                        root: root.clone(),
+                        index,
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    /// Switch the filter mode and refresh derived state. Called from the
+    /// SegmentedControl subscription when the user picks a tab.
+    fn set_filter_mode(&mut self, mode: FileTreeFilterMode, ctx: &mut ViewContext<Self>) {
+        if self.filter_mode == mode {
+            return;
+        }
+        self.filter_mode = mode;
+
+        // Selection indices are mode-specific because the flattened list is
+        // rebuilt below — drop selection so a stale index can't point into
+        // the new layout.
+        self.selected_item = None;
+
+        match mode {
+            FileTreeFilterMode::OnlyMarkdown => {
+                let opened_model = OpenedFilesModel::as_ref(ctx);
+                self.recent_md_paths = self.collect_recent_md_paths(opened_model);
+            }
+            FileTreeFilterMode::AllFiles => {
+                // RECENT only exists in OnlyMarkdown — drop derived state so
+                // it doesn't leak across mode switches.
+                self.recent_md_paths.clear();
+                self.recent_md_mouse_states.clear();
+            }
+        }
+
+        self.rebuild_flattened_items();
+        ctx.notify();
+    }
+
     /// Collects the top-5 recently-opened .md paths from OpenedFilesModel for the current workspace.
     fn collect_recent_md_paths(
         &self,
@@ -1678,11 +1848,7 @@ impl FileTreeView {
                 continue;
             }
             for (rel_path, ts) in repo_files.iter() {
-                if rel_path
-                    .to_string_lossy()
-                    .to_ascii_lowercase()
-                    .ends_with(".md")
-                {
+                if path_ends_with_md(&rel_path.to_string_lossy()) {
                     let full_path = repo_root.join(rel_path);
                     if let Ok(std_path) = StandardizedPath::try_from_local(&full_path) {
                         recent.push((std_path, *ts));
@@ -1771,8 +1937,9 @@ impl FileTreeView {
                 && !self.recent_md_paths.is_empty()
             {
                 let recent_paths = self.recent_md_paths.clone();
-                let mut recent_items: Vec<FileTreeItem> =
-                    vec![FileTreeItem::SectionLabel { label: "RECENT".to_string() }];
+                let mut recent_items: Vec<FileTreeItem> = vec![FileTreeItem::SectionLabel {
+                    label: "RECENT".to_string(),
+                }];
 
                 for recent_path in &recent_paths {
                     // Look up FileTreeFileMetadata in any root's entry map.
@@ -1789,7 +1956,7 @@ impl FileTreeView {
                         let mouse_handle = self
                             .recent_md_mouse_states
                             .entry(recent_path.clone())
-                            .or_insert_with(MouseStateHandle::default)
+                            .or_default()
                             .clone();
                         recent_items.push(FileTreeItem::File {
                             metadata,
@@ -1929,10 +2096,15 @@ impl FileTreeView {
     ///
     /// Rules:
     /// - Files are included only if their name ends with `.md` (case-insensitive).
-    /// - Directories are included only if they recursively contain at least one `.md` file.
-    /// - Dot-directory roots (depth == 0, name starting with `.`) emit a `SectionLabel`
-    ///   instead of a `DirectoryHeader` and are always expanded.
-    #[allow(clippy::too_many_arguments)]
+    /// - Directories are included only if they recursively contain at least
+    ///   one `.md` file.
+    /// - The workspace root header is hidden by design — its children are
+    ///   rendered at the top level.
+    /// - When the workspace root itself is a dot-directory (e.g. user opened
+    ///   `~/.cursor`), it is replaced by a `SectionLabel` heading with its
+    ///   children indented one level below it.
+    /// - Nested dot-directories (e.g. `repo/src/.git`) render as ordinary
+    ///   `DirectoryHeader` rows; only root-level dot-roots become labels.
     fn flatten_markdown_entry_for_root(
         &mut self,
         root_path: &StandardizedPath,
@@ -1943,27 +2115,21 @@ impl FileTreeView {
     ) {
         match entry_map.get(current_path).cloned() {
             Some(FileTreeEntryState::File(file)) => {
-                if !file
-                    .path
-                    .as_str()
-                    .to_ascii_lowercase()
-                    .ends_with(".md")
-                {
+                if !path_ends_with_md(file.path.as_str()) {
                     return;
                 }
                 let file_std_path = (*file.path).clone();
-                let (mouse_state_handle, draggable_state) =
-                    if let Some(root_dir) = self.root_directories.get_mut(root_path) {
-                        root_dir
-                            .item_states
-                            .entry(file_std_path)
-                            .or_insert_with(|| {
-                                (MouseStateHandle::default(), DraggableState::default())
-                            })
-                            .clone()
-                    } else {
-                        (MouseStateHandle::default(), DraggableState::default())
-                    };
+                let (mouse_state_handle, draggable_state) = if let Some(root_dir) =
+                    self.root_directories.get_mut(root_path)
+                {
+                    root_dir
+                        .item_states
+                        .entry(file_std_path)
+                        .or_insert_with(|| (MouseStateHandle::default(), DraggableState::default()))
+                        .clone()
+                } else {
+                    (MouseStateHandle::default(), DraggableState::default())
+                };
                 items.push(FileTreeItem::File {
                     metadata: file.clone(),
                     depth,
@@ -1972,15 +2138,20 @@ impl FileTreeView {
                 });
             }
             Some(FileTreeEntryState::Directory(dir)) => {
-                // Skip directories that contain no .md descendants.
                 if !has_markdown_descendant(entry_map, &dir.path) {
                     return;
                 }
 
-                // The workspace root itself (depth 0 == root_path) is hidden;
-                // its children are rendered as top-level items at depth 0.
                 let is_workspace_root = current_path == root_path;
                 if is_workspace_root {
+                    let dot_label = dir.path.file_name().and_then(dot_section_label);
+                    let (label_pushed, child_depth) = if let Some(label) = dot_label {
+                        items.push(FileTreeItem::SectionLabel { label });
+                        (true, 1)
+                    } else {
+                        (false, 0)
+                    };
+                    let _ = label_pushed;
                     for child in entry_map
                         .child_paths(&dir.path)
                         .sorted_by(|a, b| sort_entries_for_file_tree(a, b, entry_map))
@@ -1989,28 +2160,34 @@ impl FileTreeView {
                             root_path,
                             child,
                             entry_map,
-                            0,
+                            child_depth,
                             items,
                         );
                     }
                     return;
                 }
 
-                let is_dot_dir = dir
-                    .path
-                    .file_name()
-                    .map(|n| n.starts_with('.'))
-                    .unwrap_or(false);
-
-                if is_dot_dir {
-                    // Dot-directories become non-collapsible section labels.
-                    let label = dir
-                        .path
-                        .file_name()
-                        .map(|n| n.trim_start_matches('.').to_ascii_uppercase())
-                        .unwrap_or_else(|| "FOLDER".to_string());
-                    items.push(FileTreeItem::SectionLabel { label });
-                    // Always recurse (section headers cannot be collapsed).
+                // Nested directory — render as ordinary collapsible header.
+                let is_expanded = self.is_folder_expanded(root_path, &dir.path);
+                let dir_std_path = (*dir.path).clone();
+                let (mouse_state_handle, draggable_state) = if let Some(root_dir) =
+                    self.root_directories.get_mut(root_path)
+                {
+                    root_dir
+                        .item_states
+                        .entry(dir_std_path)
+                        .or_insert_with(|| (MouseStateHandle::default(), DraggableState::default()))
+                        .clone()
+                } else {
+                    (MouseStateHandle::default(), DraggableState::default())
+                };
+                items.push(FileTreeItem::DirectoryHeader {
+                    directory: dir.clone(),
+                    depth,
+                    mouse_state_handle,
+                    draggable_state,
+                });
+                if is_expanded {
                     for child in entry_map
                         .child_paths(&dir.path)
                         .sorted_by(|a, b| sort_entries_for_file_tree(a, b, entry_map))
@@ -2022,41 +2199,6 @@ impl FileTreeView {
                             depth + 1,
                             items,
                         );
-                    }
-                } else {
-                    let is_expanded = self.is_folder_expanded(root_path, &dir.path);
-                    let dir_std_path = (*dir.path).clone();
-                    let (mouse_state_handle, draggable_state) =
-                        if let Some(root_dir) = self.root_directories.get_mut(root_path) {
-                            root_dir
-                                .item_states
-                                .entry(dir_std_path)
-                                .or_insert_with(|| {
-                                    (MouseStateHandle::default(), DraggableState::default())
-                                })
-                                .clone()
-                        } else {
-                            (MouseStateHandle::default(), DraggableState::default())
-                        };
-                    items.push(FileTreeItem::DirectoryHeader {
-                        directory: dir.clone(),
-                        depth,
-                        mouse_state_handle,
-                        draggable_state,
-                    });
-                    if is_expanded {
-                        for child in entry_map
-                            .child_paths(&dir.path)
-                            .sorted_by(|a, b| sort_entries_for_file_tree(a, b, entry_map))
-                        {
-                            self.flatten_markdown_entry_for_root(
-                                root_path,
-                                child,
-                                entry_map,
-                                depth + 1,
-                                items,
-                            );
-                        }
                     }
                 }
             }
@@ -2541,12 +2683,7 @@ impl FileTreeView {
         // Update OpenedFilesModel BEFORE emitting so its ModelNotification is queued
         // ahead of the FileTreeEvent chain, ensuring RECENT is ready by the time
         // any subscription-triggered rebuild runs.
-        if path
-            .to_string_lossy()
-            .to_ascii_lowercase()
-            .ends_with(".md")
-        {
-            use repo_metadata::repositories::DetectedRepositories;
+        if path_ends_with_md(&path.to_string_lossy()) {
             if let Some(repo_path) = DetectedRepositories::as_ref(ctx).get_root_for_path(path) {
                 OpenedFilesModel::handle(ctx).update(ctx, |model, ctx| {
                     model.file_opened(repo_path, path.to_path_buf(), ctx);
@@ -2581,22 +2718,10 @@ impl FileTreeView {
                 if !is_remote {
                     let path = metadata.path.to_local_path_lossy();
                     self.open_file(&path, None, ctx);
-
-                    // For Rendered markdown files (FilePane/notebook), CodeViewEvent::FileOpened
-                    // never fires so scroll_to_file is never called. Sync recent_md_paths directly
-                    // here — open_file already committed file_opened synchronously, so the model
-                    // already has the new entry.
-                    #[cfg(feature = "local_fs")]
-                    if self.filter_mode == FileTreeFilterMode::OnlyMarkdown
-                        && path
-                            .to_string_lossy()
-                            .to_ascii_lowercase()
-                            .ends_with(".md")
-                    {
-                        let opened_model = OpenedFilesModel::as_ref(ctx);
-                        self.recent_md_paths = self.collect_recent_md_paths(opened_model);
-                        self.rebuild_flattened_items();
-                    }
+                    // RECENT refreshes via the OpenedFilesModel subscription —
+                    // open_file calls file_opened which queues a notify, and
+                    // the subscription rebuilds the flattened list before the
+                    // next paint.
                 }
             }
             FileTreeItem::DirectoryHeader { directory, .. } => {
@@ -2966,98 +3091,20 @@ impl FileTreeView {
         None
     }
 
-    fn render_panel_header(&self, app: &AppContext) -> Box<dyn Element> {
+    fn render_panel_header(&self, _app: &AppContext) -> Box<dyn Element> {
         use crate::pane_group::pane::view::header::PANE_HEADER_HEIGHT;
-        use warpui::elements::Expanded;
 
-        let appearance = Appearance::as_ref(app);
-        let theme = appearance.theme();
-        let font_family = appearance.ui_font_family();
-        let font_size = appearance.ui_font_size();
+        const HEADER_H_PADDING: f32 = 8.0;
 
-        // Padding constants matching SegmentedControl spacing.
-        const CONTROL_H_PADDING: f32 = 8.0;
-        const CONTROL_HEIGHT: f32 = 24.0;
+        let control = ChildView::new(&self.filter_mode_control).finish();
 
-        let tabs = [
-            (
-                FileTreeFilterMode::AllFiles,
-                "All Files",
-                self.tab_all_files_mouse.clone(),
-            ),
-            (
-                FileTreeFilterMode::OnlyMarkdown,
-                "Only Markdown",
-                self.tab_only_markdown_mouse.clone(),
-            ),
-        ];
-
-        let border_color = theme.surface_3().into();
-        let control_bg = theme.background().into();
-        let mut tabs_row = Flex::row().with_main_axis_size(MainAxisSize::Max);
-
-        for (mode, label, mouse_state) in tabs {
-            let is_selected = self.filter_mode == mode;
-            let hover_bg = theme.surface_1().into();
-            let selected_bg = theme.surface_3().into();
-            let text_color = theme.main_text_color(theme.background()).into();
-
-            let tab = Hoverable::new(mouse_state, move |mouse_state| {
-                let bg = if is_selected {
-                    selected_bg
-                } else if mouse_state.is_hovered() {
-                    hover_bg
-                } else {
-                    // Transparent: use control background
-                    control_bg
-                };
-                Container::new(
-                    Align::new(
-                        Text::new_inline(label, font_family, font_size)
-                            .with_color(text_color)
-                            .finish(),
-                    )
-                    .finish(),
-                )
-                .with_background_color(bg)
-                .with_corner_radius(CornerRadius::with_all(Radius::Pixels(3.0)))
-                .with_padding_top(2.0)
-                .with_padding_bottom(2.0)
-                .finish()
-            })
-            .on_click(move |event_ctx: &mut EventContext, _, _| {
-                event_ctx.dispatch_typed_action(FileTreeAction::SetFilterMode(mode));
-            })
-            .with_cursor(Cursor::PointingHand)
-            .finish();
-
-            tabs_row.add_child(Box::new(Expanded::new(1.0, tab)));
-        }
-
-        // Wrap in a bordered container matching SegmentedControl visual style.
-        let control = Container::new(tabs_row.finish())
-            .with_background_color(control_bg)
-            .with_border(Border::all(1.0).with_border_fill(warpui::elements::Fill::Solid(border_color)))
-            .with_corner_radius(CornerRadius::with_all(Radius::Pixels(4.0)))
-            .with_padding_top(1.0)
-            .with_padding_bottom(1.0)
-            .finish();
-
-        // Centre the control vertically within the pane header.
         Container::new(
-            ConstrainedBox::new(
-                Align::new(
-                    ConstrainedBox::new(control)
-                        .with_height(CONTROL_HEIGHT)
-                        .finish(),
-                )
+            ConstrainedBox::new(Align::new(control).finish())
+                .with_height(PANE_HEADER_HEIGHT)
                 .finish(),
-            )
-            .with_height(PANE_HEADER_HEIGHT)
-            .finish(),
         )
-        .with_padding_left(CONTROL_H_PADDING)
-        .with_padding_right(CONTROL_H_PADDING)
+        .with_padding_left(HEADER_H_PADDING)
+        .with_padding_right(HEADER_H_PADDING)
         .finish()
     }
 
@@ -3497,40 +3544,26 @@ impl TypedActionView for FileTreeView {
                 ctx.notify();
             }
             FileTreeAction::SelectPreviousItem => {
-                if let Some(selected_item) = &self.selected_item {
-                    if selected_item.index > 0 {
-                        let new_id = FileTreeIdentifier {
-                            root: selected_item.root.clone(),
-                            index: selected_item.index - 1,
-                        };
+                if let Some(selected_item) = self.selected_item.clone() {
+                    if let Some(new_id) =
+                        self.find_navigable_neighbor(&selected_item, NavDirection::Previous)
+                    {
                         self.select_id(&new_id, ctx);
                     }
-                } else if let Some(first_dir) = self.displayed_directories.first() {
-                    let id = FileTreeIdentifier {
-                        root: first_dir.clone(),
-                        index: 0,
-                    };
+                } else if let Some(id) = self.first_navigable_item() {
                     self.select_id(&id, ctx);
                 }
 
                 ctx.notify();
             }
             FileTreeAction::SelectNextItem => {
-                if let Some(selected_item) = &self.selected_item {
-                    if let Some(root_dir) = self.root_directories.get(&selected_item.root) {
-                        let new_index =
-                            (selected_item.index + 1).min(root_dir.items.len().saturating_sub(1));
-                        let new_id = FileTreeIdentifier {
-                            root: selected_item.root.clone(),
-                            index: new_index,
-                        };
+                if let Some(selected_item) = self.selected_item.clone() {
+                    if let Some(new_id) =
+                        self.find_navigable_neighbor(&selected_item, NavDirection::Next)
+                    {
                         self.select_id(&new_id, ctx);
                     }
-                } else if let Some(first_dir) = self.displayed_directories.first() {
-                    let id = FileTreeIdentifier {
-                        root: first_dir.clone(),
-                        index: 0,
-                    };
+                } else if let Some(id) = self.first_navigable_item() {
                     self.select_id(&id, ctx);
                 }
                 ctx.notify();
@@ -3567,6 +3600,12 @@ impl TypedActionView for FileTreeView {
                 let Some(item) = root_dir.items.get(id.index) else {
                     return;
                 };
+
+                // SectionLabel rows have no actionable context — don't open
+                // an empty menu.
+                if item.is_section_label() {
+                    return;
+                }
 
                 self.context_menu_state = Some(ContextMenuState {
                     position: *position,
@@ -3677,15 +3716,6 @@ impl TypedActionView for FileTreeView {
                 terminal_view.update(ctx, |view, ctx| {
                     view.handle_file_tree_drop_on_active_command(&file_path, ctx);
                 });
-            }
-            FileTreeAction::SetFilterMode(mode) => {
-                self.filter_mode = *mode;
-                if *mode == FileTreeFilterMode::OnlyMarkdown {
-                    let opened_model = OpenedFilesModel::as_ref(ctx);
-                    self.recent_md_paths = self.collect_recent_md_paths(opened_model);
-                }
-                self.rebuild_flattened_items();
-                ctx.notify();
             }
         }
     }

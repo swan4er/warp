@@ -3,8 +3,8 @@ use itertools::Itertools;
 use crate::{
     color::ColorU,
     elements::{
-        Align, Border, ConstrainedBox, Container, CornerRadius, CrossAxisAlignment, Fill, Flex,
-        Icon, MainAxisAlignment, MouseStateHandle, ParentElement, Radius, Text,
+        Align, Border, ConstrainedBox, Container, CornerRadius, CrossAxisAlignment, Expanded, Fill,
+        Flex, Icon, MainAxisAlignment, MainAxisSize, MouseStateHandle, ParentElement, Radius, Text,
     },
     fonts::FamilyId,
     platform::Cursor,
@@ -32,6 +32,12 @@ pub struct SegmentedControl<T> {
 
     /// If Some, we will set the control to disabled and use the tooltip text provided
     disabled_tooltip: Option<Cow<'static, str>>,
+
+    /// When true, the control fills the available horizontal space and each
+    /// option occupies an equal share of the parent's width. The default
+    /// behavior (false) keeps options at their natural width and caps the
+    /// total width at [`MAX_WIDTH`].
+    fill_width: bool,
 }
 
 #[derive(Debug)]
@@ -120,7 +126,16 @@ impl<T: SegmentedControlOption> SegmentedControl<T> {
             mouse_states,
             styles,
             disabled_tooltip: None,
+            fill_width: false,
         }
+    }
+
+    /// Make the control stretch to the full width of its parent, with each
+    /// option taking an equal share. Off by default to preserve the existing
+    /// fixed-width behavior used by other call sites.
+    pub fn with_fill_width(mut self, fill_width: bool) -> Self {
+        self.fill_width = fill_width;
+        self
     }
 
     /// Get the value of the currently selected option
@@ -197,6 +212,10 @@ impl<T: SegmentedControlOption> View for SegmentedControl<T> {
         let mut options_container = Flex::row()
             .with_cross_axis_alignment(CrossAxisAlignment::Center)
             .with_main_axis_alignment(MainAxisAlignment::Start);
+
+        if self.fill_width {
+            options_container = options_container.with_main_axis_size(MainAxisSize::Max);
+        }
 
         for (index, option) in self.options.iter().enumerate() {
             let is_selected = *option == self.selected_option;
@@ -349,14 +368,25 @@ impl<T: SegmentedControlOption> View for SegmentedControl<T> {
                 });
             }
 
-            options_container = options_container.with_child(hoverable.finish());
+            let option_element = hoverable.finish();
+            let option_element = if self.fill_width {
+                Expanded::new(1.0, option_element).finish()
+            } else {
+                option_element
+            };
+            options_container = options_container.with_child(option_element);
         }
 
-        let mut container = Container::new(
-            ConstrainedBox::new(options_container.finish())
+        let options_row = options_container.finish();
+        let inner: Box<dyn Element> = if self.fill_width {
+            // Stretch to the parent width — no max-width clamp.
+            options_row
+        } else {
+            ConstrainedBox::new(options_row)
                 .with_max_width(MAX_WIDTH)
-                .finish(),
-        );
+                .finish()
+        };
+        let mut container = Container::new(inner);
 
         // Apply styles from UiComponentStyles
         if let Some(background) = self.styles.background {

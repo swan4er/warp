@@ -63,7 +63,9 @@ impl FileTreeItem {
                 }
             }
             FileTreeItem::SectionLabel { .. } => {
-                unreachable!("to_render_state called on SectionLabel — use render_section_label instead")
+                unreachable!(
+                    "to_render_state called on SectionLabel — use render_section_label instead"
+                )
             }
         }
     }
@@ -73,7 +75,7 @@ impl FileTreeItem {
 /// Used for dot-directory roots and the RECENT header in OnlyMarkdown mode.
 pub(super) fn render_section_label(label: &str, appearance: &Appearance) -> Box<dyn Element> {
     let theme = appearance.theme();
-    let text_color = internal_colors::neutral_5(theme).into();
+    let text_color = internal_colors::neutral_5(theme);
 
     let text = warpui::elements::Text::new_inline(
         label.to_ascii_uppercase(),
