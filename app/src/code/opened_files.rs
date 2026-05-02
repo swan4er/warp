@@ -42,6 +42,11 @@ impl OpenedFilesModel {
         self.opened_files.get(repo_path)
     }
 
+    /// Iterate over all (repo_root, files) pairs.
+    pub fn iter_repos(&self) -> impl Iterator<Item = (&PathBuf, &OpenedFilesInRepo)> {
+        self.opened_files.iter()
+    }
+
     /// Record that a file has been opened in a repository. If the `file_path` is not within the `repo_path`,
     /// then the file is not recorded.
     #[cfg_attr(not(feature = "local_fs"), allow(dead_code))]

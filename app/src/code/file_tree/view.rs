@@ -19,9 +19,9 @@ use warp_util::standardized_path::StandardizedPath;
 use repo_metadata::repositories::DetectedRepositories;
 use warp_core::send_telemetry_from_ctx;
 use warpui::elements::{
-    AcceptedByDropTarget, Align, Clipped, ConstrainedBox, Container, Dismiss, Draggable,
-    DraggableState, Empty, FormattedTextElement, MainAxisAlignment, Percentage, Rect, SavePosition,
-    Scrollable, Shrinkable,
+    AcceptedByDropTarget, Align, Border, Clipped, ConstrainedBox, Container, CornerRadius, Dismiss,
+    Draggable, DraggableState, Empty, FormattedTextElement, MainAxisAlignment, Percentage, Radius,
+    Rect, SavePosition, Scrollable, Shrinkable,
 };
 use warpui::fonts::Style;
 use warpui::keymap::FixedBinding;
@@ -68,6 +68,8 @@ use warp_core::features::FeatureFlag;
 use warp_core::ui::theme::{color::internal_colors, Fill};
 use warp_core::HostId;
 use warpui::ui_components::components::UiComponent;
+
+use crate::code::opened_files::OpenedFilesModel;
 
 mod editing;
 mod render;
@@ -145,6 +147,7 @@ pub enum FileTreeAction {
         id: FileTreeIdentifier,
         terminal_view: WeakViewHandle<TerminalView>,
     },
+    SetFilterMode(FileTreeFilterMode),
 }
 
 pub fn init(app: &mut AppContext) {
@@ -182,6 +185,13 @@ const ITEM_FONT_SIZE: f32 = 14.;
 const FOLDER_INDENT: f32 = 16.; // Indentation per folder level
 const ITEM_PADDING: f32 = 4.;
 
+/// Filter mode for the Project Explorer panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileTreeFilterMode {
+    AllFiles,
+    OnlyMarkdown,
+}
+
 /// Represents a single item in the flattened file tree list.
 /// This is used to store the necessary information for rendering each item
 /// in the UniformList.
@@ -201,6 +211,8 @@ enum FileTreeItem {
         mouse_state_handle: MouseStateHandle,
         draggable_state: DraggableState,
     },
+    /// A non-interactive section label row (used in OnlyMarkdown mode for dot-directories).
+    SectionLabel { label: String },
 }
 
 impl FileTreeItem {
@@ -208,7 +220,14 @@ impl FileTreeItem {
         match self {
             FileTreeItem::File { metadata, .. } => &metadata.path,
             FileTreeItem::DirectoryHeader { directory, .. } => &directory.path,
+            FileTreeItem::SectionLabel { .. } => {
+                unreachable!("path() called on SectionLabel item")
+            }
         }
+    }
+
+    fn is_section_label(&self) -> bool {
+        matches!(self, FileTreeItem::SectionLabel { .. })
     }
 }
 
@@ -294,6 +313,17 @@ pub struct FileTreeView {
     /// the target is selected by the user or when the target root stops
     /// being displayed.
     pending_focus_target: Option<PendingFocusTarget>,
+    /// Current filter mode for the panel header tabs.
+    filter_mode: FileTreeFilterMode,
+    /// Hover state for the "All Files" tab button.
+    tab_all_files_mouse: MouseStateHandle,
+    /// Hover state for the "Only Markdown" tab button.
+    tab_only_markdown_mouse: MouseStateHandle,
+    /// Mouse state handles for RECENT file rows (keyed by path, preserves hover state).
+    recent_md_mouse_states: HashMap<StandardizedPath, MouseStateHandle>,
+    /// Ordered list of recently-opened .md paths for the current workspace (top 5, most recent first).
+    /// Pre-computed from OpenedFilesModel so rebuild_flattened_items can insert them into the list.
+    recent_md_paths: Vec<StandardizedPath>,
 }
 
 /// Directory the file tree wants to focus once its entry becomes available.
@@ -310,6 +340,26 @@ struct PendingFocusTarget {
     /// elsewhere since the initial focus-follow and a late metadata
     /// update must not snap them back.
     scrolled: bool,
+}
+
+/// Returns `true` if `path` (a directory) recursively contains at least one `.md` file.
+fn has_markdown_descendant(entry_map: &FileTreeEntry, path: &StandardizedPath) -> bool {
+    for child in entry_map.child_paths(path) {
+        match entry_map.get(child) {
+            Some(FileTreeEntryState::File(f)) => {
+                if f.path.as_str().to_ascii_lowercase().ends_with(".md") {
+                    return true;
+                }
+            }
+            Some(FileTreeEntryState::Directory(_)) => {
+                if has_markdown_descendant(entry_map, child) {
+                    return true;
+                }
+            }
+            None => {}
+        }
+    }
+    false
 }
 
 impl FileTreeView {
@@ -677,6 +727,19 @@ impl FileTreeView {
         #[cfg(feature = "local_fs")]
         let repository_metadata_model = RepoMetadataModel::handle(ctx);
 
+        ctx.subscribe_to_model(&OpenedFilesModel::handle(ctx), |me, _, _, ctx| {
+            if me.filter_mode == FileTreeFilterMode::OnlyMarkdown {
+                let opened_model = OpenedFilesModel::as_ref(ctx);
+                me.recent_md_paths = me.collect_recent_md_paths(opened_model);
+                me.rebuild_flattened_items();
+                ctx.notify();
+            }
+        });
+
+        ctx.subscribe_to_model(&Appearance::handle(ctx), |_, _, _, ctx| {
+            ctx.notify();
+        });
+
         let picker = Self {
             root_directories: HashMap::new(),
             displayed_directories: Vec::new(),
@@ -701,6 +764,11 @@ impl FileTreeView {
             #[cfg(feature = "local_fs")]
             registered_lazy_loaded_paths: HashSet::new(),
             pending_focus_target: None,
+            filter_mode: FileTreeFilterMode::AllFiles,
+            tab_all_files_mouse: MouseStateHandle::default(),
+            tab_only_markdown_mouse: MouseStateHandle::default(),
+            recent_md_mouse_states: HashMap::new(),
+            recent_md_paths: Vec::new(),
         };
 
         picker
@@ -772,6 +840,13 @@ impl FileTreeView {
     ) {
         self.expand_ancestors_to_path(repository_root, file_path, ctx);
 
+        // Refresh recent_md_paths before rebuilding so RECENT stays accurate
+        // regardless of the order in which model subscriptions fire.
+        if self.filter_mode == FileTreeFilterMode::OnlyMarkdown {
+            let opened_model = OpenedFilesModel::as_ref(ctx);
+            self.recent_md_paths = self.collect_recent_md_paths(opened_model);
+        }
+
         // Create a FileTreeIdentifier to search for the file in the specific root
         // We need to find the item first by rebuilding the tree, then looking for it
         self.rebuild_flattened_items();
@@ -782,6 +857,7 @@ impl FileTreeView {
                 .items
                 .iter()
                 .enumerate()
+                .filter(|(_, item)| !item.is_section_label())
                 .find(|(_, item)| *item.path() == *file_path)
             {
                 let id = FileTreeIdentifier {
@@ -1102,7 +1178,8 @@ impl FileTreeView {
                             .items
                             .iter()
                             .enumerate()
-                            .find(|(_, item)| item.path() == &selected_path)
+                            .filter(|(_, item)| !item.is_section_label())
+                        .find(|(_, item)| item.path() == &selected_path)
                         {
                             self.selected_item = Some(FileTreeIdentifier {
                                 root: new_root.clone(),
@@ -1581,6 +1658,43 @@ impl FileTreeView {
         });
     }
 
+    /// Collects the top-5 recently-opened .md paths from OpenedFilesModel for the current workspace.
+    fn collect_recent_md_paths(
+        &self,
+        opened_model: &crate::code::opened_files::OpenedFilesModel,
+    ) -> Vec<StandardizedPath> {
+        let displayed_pbs: Vec<std::path::PathBuf> = self
+            .displayed_directories
+            .iter()
+            .map(|d| d.to_local_path_lossy())
+            .collect();
+
+        let mut recent: Vec<(StandardizedPath, instant::Instant)> = vec![];
+        for (repo_root, repo_files) in opened_model.iter_repos() {
+            let is_displayed = displayed_pbs
+                .iter()
+                .any(|d| repo_root.starts_with(d) || d.starts_with(repo_root));
+            if !is_displayed {
+                continue;
+            }
+            for (rel_path, ts) in repo_files.iter() {
+                if rel_path
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .ends_with(".md")
+                {
+                    let full_path = repo_root.join(rel_path);
+                    if let Ok(std_path) = StandardizedPath::try_from_local(&full_path) {
+                        recent.push((std_path, *ts));
+                    }
+                }
+            }
+        }
+        recent.sort_by(|a, b| b.1.cmp(&a.1));
+        recent.truncate(5);
+        recent.into_iter().map(|(p, _)| p).collect()
+    }
+
     /// Rebuilds the flattened items list from the current entry tree, optionally removing an item.
     fn rebuild_flattened_items(&mut self) {
         self.rebuild_flatten_items_and_select_path(None, None);
@@ -1618,17 +1732,78 @@ impl FileTreeView {
             let selected_item_path = id_to_preserve
                 .as_ref()
                 .filter(|id| id.root == root_path)
-                .and_then(|id| root_dir.items.get(id.index).map(|item| item.path().clone()));
+                .and_then(|id| {
+                    root_dir.items.get(id.index).and_then(|item| {
+                        if item.is_section_label() {
+                            None
+                        } else {
+                            Some(item.path().clone())
+                        }
+                    })
+                });
 
-            let (new_index, removed_item) = self.flatten_entry_for_root(
-                &root_path,
-                &root_path,
-                &entry_state,
-                0,
-                selected_item_path.as_ref(),
-                path_to_remove,
-                &mut items,
-            );
+            let (new_index, removed_item) = if self.filter_mode == FileTreeFilterMode::OnlyMarkdown
+            {
+                self.flatten_markdown_entry_for_root(
+                    &root_path,
+                    &root_path,
+                    &entry_state,
+                    0,
+                    &mut items,
+                );
+                // Selection tracking is not preserved across filter mode changes.
+                (None, false)
+            } else {
+                self.flatten_entry_for_root(
+                    &root_path,
+                    &root_path,
+                    &entry_state,
+                    0,
+                    selected_item_path.as_ref(),
+                    path_to_remove,
+                    &mut items,
+                )
+            };
+
+            // In OnlyMarkdown mode, prepend RECENT section to the first root's items.
+            if self.filter_mode == FileTreeFilterMode::OnlyMarkdown
+                && Some(&root_path) == self.displayed_directories.first()
+                && !self.recent_md_paths.is_empty()
+            {
+                let recent_paths = self.recent_md_paths.clone();
+                let mut recent_items: Vec<FileTreeItem> =
+                    vec![FileTreeItem::SectionLabel { label: "RECENT".to_string() }];
+
+                for recent_path in &recent_paths {
+                    // Look up FileTreeFileMetadata in any root's entry map.
+                    let metadata = self.displayed_directories.iter().find_map(|rp| {
+                        let entry = self.root_directories.get(rp)?.entry.get(recent_path)?;
+                        if let FileTreeEntryState::File(m) = entry {
+                            Some(m.clone())
+                        } else {
+                            None
+                        }
+                    });
+
+                    if let Some(metadata) = metadata {
+                        let mouse_handle = self
+                            .recent_md_mouse_states
+                            .entry(recent_path.clone())
+                            .or_insert_with(MouseStateHandle::default)
+                            .clone();
+                        recent_items.push(FileTreeItem::File {
+                            metadata,
+                            depth: 1,
+                            mouse_state_handle: mouse_handle,
+                            draggable_state: DraggableState::default(),
+                        });
+                    }
+                }
+
+                // Prepend: recent_items + tree items
+                recent_items.extend(items);
+                items = recent_items;
+            }
 
             if let Some(root_dir) = self.root_directories.get_mut(&root_path) {
                 root_dir.items = items;
@@ -1748,6 +1923,145 @@ impl FileTreeView {
         }
 
         (selected_item_index, removed_item)
+    }
+
+    /// Flattens a markdown-filtered tree for a root directory into `items`.
+    ///
+    /// Rules:
+    /// - Files are included only if their name ends with `.md` (case-insensitive).
+    /// - Directories are included only if they recursively contain at least one `.md` file.
+    /// - Dot-directory roots (depth == 0, name starting with `.`) emit a `SectionLabel`
+    ///   instead of a `DirectoryHeader` and are always expanded.
+    #[allow(clippy::too_many_arguments)]
+    fn flatten_markdown_entry_for_root(
+        &mut self,
+        root_path: &StandardizedPath,
+        current_path: &StandardizedPath,
+        entry_map: &FileTreeEntry,
+        depth: usize,
+        items: &mut Vec<FileTreeItem>,
+    ) {
+        match entry_map.get(current_path).cloned() {
+            Some(FileTreeEntryState::File(file)) => {
+                if !file
+                    .path
+                    .as_str()
+                    .to_ascii_lowercase()
+                    .ends_with(".md")
+                {
+                    return;
+                }
+                let file_std_path = (*file.path).clone();
+                let (mouse_state_handle, draggable_state) =
+                    if let Some(root_dir) = self.root_directories.get_mut(root_path) {
+                        root_dir
+                            .item_states
+                            .entry(file_std_path)
+                            .or_insert_with(|| {
+                                (MouseStateHandle::default(), DraggableState::default())
+                            })
+                            .clone()
+                    } else {
+                        (MouseStateHandle::default(), DraggableState::default())
+                    };
+                items.push(FileTreeItem::File {
+                    metadata: file.clone(),
+                    depth,
+                    mouse_state_handle,
+                    draggable_state,
+                });
+            }
+            Some(FileTreeEntryState::Directory(dir)) => {
+                // Skip directories that contain no .md descendants.
+                if !has_markdown_descendant(entry_map, &dir.path) {
+                    return;
+                }
+
+                // The workspace root itself (depth 0 == root_path) is hidden;
+                // its children are rendered as top-level items at depth 0.
+                let is_workspace_root = current_path == root_path;
+                if is_workspace_root {
+                    for child in entry_map
+                        .child_paths(&dir.path)
+                        .sorted_by(|a, b| sort_entries_for_file_tree(a, b, entry_map))
+                    {
+                        self.flatten_markdown_entry_for_root(
+                            root_path,
+                            child,
+                            entry_map,
+                            0,
+                            items,
+                        );
+                    }
+                    return;
+                }
+
+                let is_dot_dir = dir
+                    .path
+                    .file_name()
+                    .map(|n| n.starts_with('.'))
+                    .unwrap_or(false);
+
+                if is_dot_dir {
+                    // Dot-directories become non-collapsible section labels.
+                    let label = dir
+                        .path
+                        .file_name()
+                        .map(|n| n.trim_start_matches('.').to_ascii_uppercase())
+                        .unwrap_or_else(|| "FOLDER".to_string());
+                    items.push(FileTreeItem::SectionLabel { label });
+                    // Always recurse (section headers cannot be collapsed).
+                    for child in entry_map
+                        .child_paths(&dir.path)
+                        .sorted_by(|a, b| sort_entries_for_file_tree(a, b, entry_map))
+                    {
+                        self.flatten_markdown_entry_for_root(
+                            root_path,
+                            child,
+                            entry_map,
+                            depth + 1,
+                            items,
+                        );
+                    }
+                } else {
+                    let is_expanded = self.is_folder_expanded(root_path, &dir.path);
+                    let dir_std_path = (*dir.path).clone();
+                    let (mouse_state_handle, draggable_state) =
+                        if let Some(root_dir) = self.root_directories.get_mut(root_path) {
+                            root_dir
+                                .item_states
+                                .entry(dir_std_path)
+                                .or_insert_with(|| {
+                                    (MouseStateHandle::default(), DraggableState::default())
+                                })
+                                .clone()
+                        } else {
+                            (MouseStateHandle::default(), DraggableState::default())
+                        };
+                    items.push(FileTreeItem::DirectoryHeader {
+                        directory: dir.clone(),
+                        depth,
+                        mouse_state_handle,
+                        draggable_state,
+                    });
+                    if is_expanded {
+                        for child in entry_map
+                            .child_paths(&dir.path)
+                            .sorted_by(|a, b| sort_entries_for_file_tree(a, b, entry_map))
+                        {
+                            self.flatten_markdown_entry_for_root(
+                                root_path,
+                                child,
+                                entry_map,
+                                depth + 1,
+                                items,
+                            );
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
     }
 
     /// Renders a file item with proper indentation and optional hover/selected styling
@@ -1882,6 +2196,7 @@ impl FileTreeView {
             FileTreeItem::DirectoryHeader { directory, .. } => {
                 Some(self.is_folder_expanded(root_path, &directory.path))
             }
+            FileTreeItem::SectionLabel { .. } => None,
         }
     }
 
@@ -1896,6 +2211,10 @@ impl FileTreeView {
         let Some(item) = root_dir.items.get(id.index) else {
             return Empty::new().finish();
         };
+
+        if item.is_section_label() {
+            return Empty::new().finish();
+        }
 
         let item_highlight_state = ItemHighlightState::Selected;
         let render_state = item.to_render_state(None /* is_expanded */, appearance);
@@ -1931,6 +2250,11 @@ impl FileTreeView {
         let Some(item) = root_dir.items.get(id.index) else {
             return Empty::new().finish();
         };
+
+        // SectionLabel items are rendered without hover/selection/drag logic.
+        if let FileTreeItem::SectionLabel { label } = item {
+            return render::render_section_label(label, appearance);
+        }
 
         let is_selected = self.selected_item.as_ref() == Some(id);
         let is_expanded = self.is_item_expanded(&id.root, item);
@@ -2065,7 +2389,11 @@ impl FileTreeView {
     fn selected_item_std_path(&self) -> Option<StandardizedPath> {
         self.selected_item.as_ref().and_then(|id| {
             let root_dir = self.root_directories.get(&id.root)?;
-            root_dir.items.get(id.index).map(|item| item.path().clone())
+            let item = root_dir.items.get(id.index)?;
+            if item.is_section_label() {
+                return None;
+            }
+            Some(item.path().clone())
         })
     }
 
@@ -2073,6 +2401,9 @@ impl FileTreeView {
     fn relative_path_for_item(&self, id: &FileTreeIdentifier) -> Option<PathBuf> {
         let root_dir = self.root_directories.get(&id.root)?;
         let item = root_dir.items.get(id.index)?;
+        if item.is_section_label() {
+            return None;
+        }
 
         let repository_root = self.root_for_path(&id.root)?;
         item.path()
@@ -2207,6 +2538,22 @@ impl FileTreeView {
             ctx
         );
 
+        // Update OpenedFilesModel BEFORE emitting so its ModelNotification is queued
+        // ahead of the FileTreeEvent chain, ensuring RECENT is ready by the time
+        // any subscription-triggered rebuild runs.
+        if path
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .ends_with(".md")
+        {
+            use repo_metadata::repositories::DetectedRepositories;
+            if let Some(repo_path) = DetectedRepositories::as_ref(ctx).get_root_for_path(path) {
+                OpenedFilesModel::handle(ctx).update(ctx, |model, ctx| {
+                    model.file_opened(repo_path, path.to_path_buf(), ctx);
+                });
+            }
+        }
+
         ctx.emit(FileTreeEvent::OpenFile {
             path: path.to_path_buf(),
             target,
@@ -2234,11 +2581,30 @@ impl FileTreeView {
                 if !is_remote {
                     let path = metadata.path.to_local_path_lossy();
                     self.open_file(&path, None, ctx);
+
+                    // For Rendered markdown files (FilePane/notebook), CodeViewEvent::FileOpened
+                    // never fires so scroll_to_file is never called. Sync recent_md_paths directly
+                    // here — open_file already committed file_opened synchronously, so the model
+                    // already has the new entry.
+                    #[cfg(feature = "local_fs")]
+                    if self.filter_mode == FileTreeFilterMode::OnlyMarkdown
+                        && path
+                            .to_string_lossy()
+                            .to_ascii_lowercase()
+                            .ends_with(".md")
+                    {
+                        let opened_model = OpenedFilesModel::as_ref(ctx);
+                        self.recent_md_paths = self.collect_recent_md_paths(opened_model);
+                        self.rebuild_flattened_items();
+                    }
                 }
             }
             FileTreeItem::DirectoryHeader { directory, .. } => {
                 let dir_std = (*directory.path).clone();
                 self.toggle_folder_expansion(&id.root, &dir_std, ctx);
+            }
+            FileTreeItem::SectionLabel { .. } => {
+                return;
             }
         }
 
@@ -2279,6 +2645,9 @@ impl FileTreeView {
             // because there is no local filesystem or editor support.
         } else {
             match item {
+                FileTreeItem::SectionLabel { .. } => {
+                    return items;
+                }
                 FileTreeItem::File { .. } => {
                     let path_local = item.path().to_local_path_lossy();
                     if !is_file_content_binary(&path_local) {
@@ -2595,6 +2964,179 @@ impl FileTreeView {
             current_index += data.items.len();
         }
         None
+    }
+
+    fn render_panel_header(&self, app: &AppContext) -> Box<dyn Element> {
+        use crate::pane_group::pane::view::header::PANE_HEADER_HEIGHT;
+        use warpui::elements::Expanded;
+
+        let appearance = Appearance::as_ref(app);
+        let theme = appearance.theme();
+        let font_family = appearance.ui_font_family();
+        let font_size = appearance.ui_font_size();
+
+        // Padding constants matching SegmentedControl spacing.
+        const CONTROL_H_PADDING: f32 = 8.0;
+        const CONTROL_HEIGHT: f32 = 24.0;
+
+        let tabs = [
+            (
+                FileTreeFilterMode::AllFiles,
+                "All Files",
+                self.tab_all_files_mouse.clone(),
+            ),
+            (
+                FileTreeFilterMode::OnlyMarkdown,
+                "Only Markdown",
+                self.tab_only_markdown_mouse.clone(),
+            ),
+        ];
+
+        let border_color = theme.surface_3().into();
+        let control_bg = theme.background().into();
+        let mut tabs_row = Flex::row().with_main_axis_size(MainAxisSize::Max);
+
+        for (mode, label, mouse_state) in tabs {
+            let is_selected = self.filter_mode == mode;
+            let hover_bg = theme.surface_1().into();
+            let selected_bg = theme.surface_3().into();
+            let text_color = theme.main_text_color(theme.background()).into();
+
+            let tab = Hoverable::new(mouse_state, move |mouse_state| {
+                let bg = if is_selected {
+                    selected_bg
+                } else if mouse_state.is_hovered() {
+                    hover_bg
+                } else {
+                    // Transparent: use control background
+                    control_bg
+                };
+                Container::new(
+                    Align::new(
+                        Text::new_inline(label, font_family, font_size)
+                            .with_color(text_color)
+                            .finish(),
+                    )
+                    .finish(),
+                )
+                .with_background_color(bg)
+                .with_corner_radius(CornerRadius::with_all(Radius::Pixels(3.0)))
+                .with_padding_top(2.0)
+                .with_padding_bottom(2.0)
+                .finish()
+            })
+            .on_click(move |event_ctx: &mut EventContext, _, _| {
+                event_ctx.dispatch_typed_action(FileTreeAction::SetFilterMode(mode));
+            })
+            .with_cursor(Cursor::PointingHand)
+            .finish();
+
+            tabs_row.add_child(Box::new(Expanded::new(1.0, tab)));
+        }
+
+        // Wrap in a bordered container matching SegmentedControl visual style.
+        let control = Container::new(tabs_row.finish())
+            .with_background_color(control_bg)
+            .with_border(Border::all(1.0).with_border_fill(warpui::elements::Fill::Solid(border_color)))
+            .with_corner_radius(CornerRadius::with_all(Radius::Pixels(4.0)))
+            .with_padding_top(1.0)
+            .with_padding_bottom(1.0)
+            .finish();
+
+        // Centre the control vertically within the pane header.
+        Container::new(
+            ConstrainedBox::new(
+                Align::new(
+                    ConstrainedBox::new(control)
+                        .with_height(CONTROL_HEIGHT)
+                        .finish(),
+                )
+                .finish(),
+            )
+            .with_height(PANE_HEADER_HEIGHT)
+            .finish(),
+        )
+        .with_padding_left(CONTROL_H_PADDING)
+        .with_padding_right(CONTROL_H_PADDING)
+        .finish()
+    }
+
+    fn render_markdown_tree(&self, app: &AppContext) -> Box<dyn Element> {
+        let appearance = Appearance::as_ref(app);
+        let theme = appearance.theme();
+        let num_items = self.total_item_count();
+
+        if num_items == 0 {
+            return self.render_error_state(
+                "No markdown files found in this workspace.".to_string(),
+                app,
+            );
+        }
+
+        let view_handle = self.view_handle.clone();
+        let uniform_list = UniformList::new(
+            self.list_state.clone(),
+            num_items,
+            move |range: Range<usize>, app: &AppContext| {
+                let appearance = Appearance::as_ref(app);
+                let view_handle = view_handle
+                    .upgrade(app)
+                    .expect("view handle should be valid");
+                let view = view_handle.as_ref(app);
+                range
+                    .filter_map(|global_index| {
+                        let item_id = view.identifier_from_global_index(global_index)?;
+                        Some(view.render_item(&item_id, appearance))
+                    })
+                    .collect::<Vec<_>>()
+                    .into_iter()
+            },
+        )
+        .finish_scrollable();
+
+        let content_column = Flex::column()
+            .with_main_axis_size(MainAxisSize::Max)
+            .with_child(
+                Shrinkable::new(
+                    1.,
+                    Scrollable::vertical(
+                        self.scroll_state.clone(),
+                        uniform_list,
+                        ScrollbarWidth::Auto,
+                        theme.nonactive_ui_detail().into(),
+                        theme.active_ui_detail().into(),
+                        warpui::elements::Fill::None,
+                    )
+                    .with_overlayed_scrollbar()
+                    .finish(),
+                )
+                .finish(),
+            )
+            .finish();
+
+        let main_content = Align::new(content_column).top_center().finish();
+        let container = Container::new(main_content)
+            .with_padding_bottom(12.)
+            .with_horizontal_padding(8.)
+            .finish();
+
+        let positioned_content = SavePosition::new(container, &self.position_id).finish();
+        let mut stack = Stack::new();
+        stack.add_child(positioned_content);
+
+        if let Some(context_menu_state) = &self.context_menu_state {
+            stack.add_positioned_overlay_child(
+                ChildView::new(&self.context_menu).finish(),
+                OffsetPositioning::offset_from_parent(
+                    context_menu_state.position,
+                    ParentOffsetBounds::WindowByPosition,
+                    ParentAnchor::TopLeft,
+                    ChildAnchor::TopLeft,
+                ),
+            );
+        }
+
+        stack.finish()
     }
 
     fn render_file_tree(&self, app: &AppContext) -> Box<dyn Element> {
@@ -2924,7 +3466,17 @@ impl View for FileTreeView {
             return self.render_loading_state(app);
         }
 
-        self.render_file_tree(app)
+        let header = self.render_panel_header(app);
+        let content = match self.filter_mode {
+            FileTreeFilterMode::AllFiles => self.render_file_tree(app),
+            FileTreeFilterMode::OnlyMarkdown => self.render_markdown_tree(app),
+        };
+
+        Flex::column()
+            .with_main_axis_size(MainAxisSize::Max)
+            .with_child(header)
+            .with_child(Shrinkable::new(1.0, content).finish())
+            .finish()
     }
 
     fn on_blur(&mut self, _: &BlurContext, ctx: &mut ViewContext<Self>) {
@@ -3111,6 +3663,10 @@ impl TypedActionView for FileTreeView {
                     return;
                 };
 
+                if item.is_section_label() {
+                    return;
+                }
+
                 let path_str = item.path().as_str();
 
                 let Some(terminal_view) = terminal_view.upgrade(ctx) else {
@@ -3122,8 +3678,18 @@ impl TypedActionView for FileTreeView {
                     view.handle_file_tree_drop_on_active_command(&file_path, ctx);
                 });
             }
+            FileTreeAction::SetFilterMode(mode) => {
+                self.filter_mode = *mode;
+                if *mode == FileTreeFilterMode::OnlyMarkdown {
+                    let opened_model = OpenedFilesModel::as_ref(ctx);
+                    self.recent_md_paths = self.collect_recent_md_paths(opened_model);
+                }
+                self.rebuild_flattened_items();
+                ctx.notify();
+            }
         }
     }
 }
+
 #[cfg(test)]
 mod view_tests;
