@@ -56,7 +56,7 @@ Figma: none provided.
 
 ### Only Markdown mode — dot-directories
 
-18. A workspace-root directory (a path supplied as a working directory to the panel) whose name begins with `.` — a dot-directory, e.g. `.claude`, `.cursor`, `.worktree` — is rendered as a labeled section header rather than as an ordinary collapsible directory row. The section label is the directory name uppercased with the leading dot removed: `.claude` → **CLAUDE**, `.cursor` → **CURSOR**, `.worktree` → **WORKTREE**. Nested dot-directories deeper in the tree (e.g. `repo/src/.git`, `repo/.idea`) keep the ordinary collapsible directory row — the section-label promotion applies only at the workspace-root level.
+18. Any dot-directory that appears at the **top rendered level** in Only Markdown mode is rendered as a labeled section header rather than as an ordinary collapsible directory row. This includes both (a) a workspace-root path that itself starts with `.` (e.g. the user opened `~/.cursor` as a working directory) and (b) a dot-directory that is a direct child of a non-dot workspace root (e.g. `.claude/` inside `/my-project`). The section label is the directory name uppercased with the leading dot removed: `.claude` → **CLAUDE**, `.cursor` → **CURSOR**, `.worktree` → **WORKTREE**. Dot-directories nested deeper in the tree (e.g. `repo/src/.git`) keep the ordinary collapsible directory row.
 
 19. The section header is visually distinct from ordinary tree rows (e.g. all-caps label, no indent, no expand/collapse chevron). It is not clickable and does not toggle.
 

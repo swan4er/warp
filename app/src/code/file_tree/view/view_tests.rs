@@ -1258,26 +1258,54 @@ fn flatten_markdown_renders_nested_dot_dirs_as_directory_headers() {
             initialize_app(&mut app);
             let (_, file_tree_view) = app.add_window(WindowStyle::NotStealFocus, FileTreeView::new);
 
-            // Non-dot workspace root with a nested `.git` containing a .md.
-            // The nested dot-dir must NOT become a SectionLabel — only
-            // root-level dot-displayed-roots earn labels.
+            // Non-dot workspace root with `src/.git` (depth > 0) containing a .md.
+            // Only depth-0 dot-dirs earn SectionLabel; deeper ones stay DirectoryHeader.
             let repo = std::path::PathBuf::from("/repo_nested_dot");
-            let nested_dot = repo.join(".git");
+            let src = repo.join("src");
+            let nested_dot = src.join(".git");
             let nested_md = nested_dot.join("hooks_readme.md");
             let entry = build_entry_tree(
                 &repo,
-                &[(nested_dot.as_path(), true), (nested_md.as_path(), false)],
+                &[
+                    (src.as_path(), true),
+                    (nested_dot.as_path(), true),
+                    (nested_md.as_path(), false),
+                ],
             );
 
             file_tree_view.update(&mut app, |view, _ctx| {
-                install_root_and_flatten(view, std_path(&repo), entry);
+                // Pre-expand src so its children are visible.
+                let mut expanded = std::collections::HashSet::new();
+                expanded.insert(std_path(&repo));
+                expanded.insert(std_path(&src));
+                view.root_directories.insert(
+                    std_path(&repo),
+                    crate::code::file_tree::view::RootDirectory {
+                        entry,
+                        expanded_folders: expanded,
+                        items: Vec::new(),
+                        item_states: std::collections::HashMap::new(),
+                        remote_host_id: None,
+                    },
+                );
+                view.displayed_directories = vec![std_path(&repo)];
+                view.filter_mode =
+                    crate::code::file_tree::view::FileTreeFilterMode::OnlyMarkdown;
+                view.rebuild_flattened_items();
             });
 
             file_tree_view.read(&app, |view, _ctx| {
                 let items = &view.root_directories[&std_path(&repo)].items;
                 let labels: Vec<String> = items.iter().map(item_label).collect();
 
-                // The nested .git appears as a DirectoryHeader, not a label.
+                // `src` is a non-dot dir at depth 0 → DirectoryHeader.
+                assert!(
+                    labels
+                        .iter()
+                        .any(|l| l.starts_with("dir:") && l.contains("/src@0")),
+                    "src/ should be a DirectoryHeader at depth 0: {labels:?}"
+                );
+                // `.git` is nested at depth > 0 → DirectoryHeader, not SectionLabel.
                 assert!(
                     labels
                         .iter()
@@ -1286,7 +1314,7 @@ fn flatten_markdown_renders_nested_dot_dirs_as_directory_headers() {
                 );
                 assert!(
                     !labels.iter().any(|l| l.starts_with("label:")),
-                    "no section labels at nested level: {labels:?}"
+                    "no section labels for deeply nested dot-dirs: {labels:?}"
                 );
             });
         })
@@ -1321,6 +1349,64 @@ fn flatten_markdown_dot_displayed_root_emits_section_label() {
                 assert!(
                     labels.iter().any(|l| l.contains("prompt.md@1")),
                     "prompt.md must be indented one level under the label: {labels:?}"
+                );
+            });
+        })
+    });
+}
+
+#[test]
+fn flatten_markdown_top_level_dot_dir_under_non_dot_root_emits_section_label() {
+    VirtualFS::test("flatten_md_top_level_dot", |_dirs, _vfs| {
+        App::test((), |mut app| async move {
+            initialize_app(&mut app);
+            let (_, file_tree_view) = app.add_window(WindowStyle::NotStealFocus, FileTreeView::new);
+
+            // Non-dot workspace root `/my-project` containing `.claude/` at the
+            // top level. `.claude` must be promoted to SectionLabel("CLAUDE") and
+            // its children rendered at depth 1.
+            let repo = std::path::PathBuf::from("/my-project");
+            let claude_dir = repo.join(".claude");
+            let note = claude_dir.join("note.md");
+            let src = repo.join("src");
+            let main_rs = src.join("main.rs");
+            let entry = build_entry_tree(
+                &repo,
+                &[
+                    (claude_dir.as_path(), true),
+                    (note.as_path(), false),
+                    (src.as_path(), true),
+                    (main_rs.as_path(), false),
+                ],
+            );
+
+            file_tree_view.update(&mut app, |view, _ctx| {
+                install_root_and_flatten(view, std_path(&repo), entry);
+            });
+
+            file_tree_view.read(&app, |view, _ctx| {
+                let items = &view.root_directories[&std_path(&repo)].items;
+                let labels: Vec<String> = items.iter().map(item_label).collect();
+
+                // `.claude` at depth 0 → SectionLabel.
+                assert!(
+                    labels.iter().any(|l| l == "label:CLAUDE"),
+                    ".claude/ must appear as SectionLabel CLAUDE: {labels:?}"
+                );
+                // Its child note.md is indented at depth 1.
+                assert!(
+                    labels.iter().any(|l| l.contains("note.md@1")),
+                    "note.md must be indented at depth 1 under CLAUDE: {labels:?}"
+                );
+                // Non-dot `src` has no .md descendants and must be hidden.
+                assert!(
+                    !labels.iter().any(|l| l.contains("/src")),
+                    "src/ has no .md descendants and must be absent: {labels:?}"
+                );
+                // No DirectoryHeader for `.claude` itself.
+                assert!(
+                    !labels.iter().any(|l| l.starts_with("dir:") && l.contains("/.claude")),
+                    ".claude must not appear as DirectoryHeader: {labels:?}"
                 );
             });
         })

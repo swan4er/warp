@@ -944,12 +944,16 @@ impl FileTreeView {
         // We need to find the item first by rebuilding the tree, then looking for it
         self.rebuild_flattened_items();
 
-        // Now find the item in the specific root
+        // Now find the item in the specific root.
+        // In OnlyMarkdown mode the same .md path also appears in RECENT at the
+        // top of the list — iterate in reverse so the selection lands on the
+        // tree row, not the RECENT copy.
         if let Some(root_dir) = self.root_directories.get(repository_root) {
             if let Some((index, _)) = root_dir
                 .items
                 .iter()
                 .enumerate()
+                .rev()
                 .filter(|(_, item)| !item.is_section_label())
                 .find(|(_, item)| *item.path() == *file_path)
             {
@@ -2167,6 +2171,28 @@ impl FileTreeView {
                     return;
                 }
 
+                // A dot-directory at the top rendered level (depth == 0) is promoted
+                // to a SectionLabel, matching the treatment of dot workspace roots.
+                // Only truly nested dot-dirs (depth > 0) remain as DirectoryHeader.
+                if depth == 0 {
+                    if let Some(label) = dir.path.file_name().and_then(dot_section_label) {
+                        items.push(FileTreeItem::SectionLabel { label });
+                        for child in entry_map
+                            .child_paths(&dir.path)
+                            .sorted_by(|a, b| sort_entries_for_file_tree(a, b, entry_map))
+                        {
+                            self.flatten_markdown_entry_for_root(
+                                root_path,
+                                child,
+                                entry_map,
+                                1,
+                                items,
+                            );
+                        }
+                        return;
+                    }
+                }
+
                 // Nested directory — render as ordinary collapsible header.
                 let is_expanded = self.is_folder_expanded(root_path, &dir.path);
                 let dir_std_path = (*dir.path).clone();
@@ -2712,16 +2738,25 @@ impl FileTreeView {
 
         let is_remote = root_dir.is_remote();
 
+        // Capture path and remote-flag before the match so borrows on
+        // item/root_dir end before the mutable rebuild below.
+        let opened_md_path: Option<StandardizedPath> =
+            if let FileTreeItem::File { metadata, .. } = item {
+                if !is_remote && path_ends_with_md(metadata.path.as_str()) {
+                    Some((*metadata.path).clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
         match item {
             FileTreeItem::File { metadata, .. } => {
                 // Remote file trees don't support opening files in the editor.
                 if !is_remote {
                     let path = metadata.path.to_local_path_lossy();
                     self.open_file(&path, None, ctx);
-                    // RECENT refreshes via the OpenedFilesModel subscription —
-                    // open_file calls file_opened which queues a notify, and
-                    // the subscription rebuilds the flattened list before the
-                    // next paint.
                 }
             }
             FileTreeItem::DirectoryHeader { directory, .. } => {
@@ -2730,6 +2765,33 @@ impl FileTreeView {
             }
             FileTreeItem::SectionLabel { .. } => {
                 return;
+            }
+        }
+
+        // For .md files in OnlyMarkdown mode, refresh RECENT synchronously so
+        // it appears in the same render cycle. After rebuild, RECENT may have
+        // grown by one row, shifting all indices. Re-locate the file by path
+        // to avoid landing the selection on the wrong item.
+        if self.filter_mode == FileTreeFilterMode::OnlyMarkdown {
+            if let Some(ref md_path) = opened_md_path {
+                let opened_model = OpenedFilesModel::as_ref(ctx);
+                self.recent_md_paths = self.collect_recent_md_paths(opened_model);
+                self.rebuild_flattened_items();
+                if let Some(root_dir) = self.root_directories.get(&id.root) {
+                    // The same .md path also appears in RECENT at the top of
+                    // the list. Use rposition so the selection lands on the
+                    // tree row the user actually clicked, not the RECENT copy.
+                    if let Some(new_index) = root_dir.items.iter().rposition(|it| {
+                        !it.is_section_label() && it.path() == md_path
+                    }) {
+                        let new_id = FileTreeIdentifier {
+                            root: id.root.clone(),
+                            index: new_index,
+                        };
+                        self.select_id(&new_id, ctx);
+                        return;
+                    }
+                }
             }
         }
 

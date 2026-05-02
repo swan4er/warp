@@ -108,7 +108,8 @@ Free function `has_markdown_descendant(entry_map, path) -> bool` for O(subtree) 
 - **Workspace root** (`current_path == root_path`):
   - If the root's name starts with `.` (e.g. user opened `~/.cursor`), push a `SectionLabel` with the uppercased label, then recurse children at `depth = 1` so they sit visually under the heading.
   - Otherwise, the root header is hidden by design — recurse children directly at `depth = 0`. (See PRODUCT §22; users explicitly do not want the workspace-root header in this mode.)
-- **Nested directories**: always render as ordinary collapsible `DirectoryHeader`, regardless of whether the name starts with `.`. Section-label promotion is reserved for workspace-root-level dot-directories.
+- **Directories at rendered depth 0** (direct children of a non-dot workspace root, called with `depth = 0`): if the directory name starts with `.`, push a `SectionLabel` and recurse children at `depth = 1` — same behaviour as a dot workspace root. Non-dot directories at depth 0 render as ordinary `DirectoryHeader`.
+- **Nested directories** (depth > 0): always render as ordinary collapsible `DirectoryHeader`, regardless of whether the name starts with `.`. Section-label promotion does not apply below the top rendered level — this prevents deep internal directories like `repo/src/.git` from becoming section headers.
 
 ### 6. RECENT section — unified with tree items
 
